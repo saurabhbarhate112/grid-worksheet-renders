@@ -20,6 +20,7 @@ RES = int(SPEC.get("res", 950))
 if len(argv) > 3:
     RES = int(argv[3])
 os.makedirs(OUT, exist_ok=True)
+FLAT = os.environ.get("FLAT2D") == "1"   # 2D mode: orthographic front view, data passes for the 2D painter
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -537,6 +538,14 @@ cam.location = target + Vector((0, -dist * math.cos(elev), dist * math.sin(elev)
 cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
 cam_data.dof.focus_distance = (target - cam.location).length - Dp * 0.25
 scene.camera = cam
+if FLAT:
+    cam_data.type = "ORTHO"
+    cam_data.dof.use_dof = False
+    elev = math.radians(SPEC.get("elev2d", 4.0))
+    cam_data.ortho_scale = extent / SPEC.get("frame2d", 0.80)
+    cam_data.clip_end = 1000.0
+    cam.location = target + Vector((0, -6 * S * math.cos(elev), 6 * S * math.sin(elev)))
+    cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
 
 
 def area(name, loc, size, energy, color=(1, 1, 1), size_y=None):
@@ -628,6 +637,96 @@ scene.view_settings.view_transform = "AgX"
 scene.view_settings.look = SPEC.get("look", "AgX - Punchy")
 scene.view_settings.exposure = L.get("exposure", 0.8)
 r.filepath = os.path.join(OUT, "photo.png")
+
+
+def flat_passes(prefix):
+    """Render lighting-independent data passes (albedo, normal, AO, material id) to EXR files."""
+    vl = scene.view_layers[0]
+    vl.use_pass_normal = True
+    vl.use_pass_diffuse_color = True
+    vl.use_pass_glossy_color = True
+    vl.use_pass_transmission_color = True
+    vl.use_pass_emit = True
+    vl.use_pass_ambient_occlusion = True
+    vl.use_pass_material_index = True
+    scene.use_nodes = True
+    tree = scene.node_tree
+    for n in list(tree.nodes):
+        tree.nodes.remove(n)
+    rl = tree.nodes.new("CompositorNodeRLayers")
+    fo = tree.nodes.new("CompositorNodeOutputFile")
+    fo.base_path = OUT
+    fo.format.file_format = "OPEN_EXR"
+    fo.format.color_depth = "32"
+    fo.format.exr_codec = "ZIP"
+    fo.format.color_mode = "RGB"
+    fo.file_slots.clear()
+    for nm in ("Normal", "DiffCol", "GlossCol", "TransCol", "Emit", "AO", "IndexMA", "Alpha"):
+        fo.file_slots.new(f"{prefix}_{nm}_")
+        tree.links.new(rl.outputs[nm], fo.inputs[f"{prefix}_{nm}_"])
+    r.engine = "CYCLES"
+    c.samples = 24
+    c.use_adaptive_sampling = False
+    c.use_denoising = False
+    c.max_bounces = 1
+    r.film_transparent = True
+    scene.frame_current = 1
+    r.filepath = os.path.join(OUT, f"{prefix}_combined.png")
+    bpy.ops.render.render(write_still=False)
+    import numpy as np
+    arrs = {}
+    for nm in ("Normal", "DiffCol", "GlossCol", "TransCol", "Emit", "AO", "IndexMA", "Alpha"):
+        src = os.path.join(OUT, f"{prefix}_{nm}_0001.exr")
+        im = bpy.data.images.load(src)
+        im.colorspace_settings.name = "Non-Color"
+        w, h = im.size
+        px = np.empty(w * h * 4, np.float32)
+        im.pixels.foreach_get(px)
+        px = px.reshape(h, w, 4)[::-1, :, :3]          # top row first
+        arrs[nm] = px[..., 0] if nm in ("AO", "IndexMA", "Alpha") else px
+        bpy.data.images.remove(im)
+        os.remove(src)
+    np.savez_compressed(os.path.join(OUT, f"{prefix}_passes.npz"),
+                        **{k: v.astype(np.float16) for k, v in arrs.items()})
+    scene.use_nodes = False
+
+
+if FLAT:
+    bdo.hide_render = True
+    for fo_ in [o for o in scene.objects if o.name.startswith("flag")]:
+        fo_.hide_render = True
+    for lo in [o for o in scene.objects if o.type == "LIGHT"]:
+        lo.hide_render = True
+    w2 = bpy.data.worlds.new("w2")
+    w2.use_nodes = True
+    w2.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+    w2.light_settings.distance = 0.12 * S
+    scene.world = w2
+    for k, mt in enumerate(SPEC["materials"].keys()):
+        mats[mt].pass_index = k + 1
+    json.dump({k + 1: [mt, SPEC["materials"][mt]] for k, mt in enumerate(SPEC["materials"].keys())},
+              open(os.path.join(OUT, "matindex.json"), "w"))
+    flat_passes("B")                                   # what the eye sees first (glass included)
+    def _vanish(mt):
+        ntg = _nodes(mats[mt])
+        go = ntg.nodes.new("ShaderNodeOutputMaterial")
+        gt = ntg.nodes.new("ShaderNodeBsdfTransparent")
+        ntg.links.new(gt.outputs[0], go.inputs["Surface"])
+
+    def _liquid(mv):
+        return mv.get("kind") == "glass" and mv.get("ior", 1.48) < 1.46
+
+    vessel = [mt for mt, mv in SPEC["materials"].items() if mv.get("kind") == "glass" and not _liquid(mv)]
+    liquid = [mt for mt, mv in SPEC["materials"].items() if _liquid(mv)]
+    if vessel or liquid:
+        for mt in vessel:                              # A: see through the glass vessel (liquids still there)
+            _vanish(mt)
+        flat_passes("A")
+    if liquid:
+        for mt in liquid:                              # C: see through the liquid as well
+            _vanish(mt)
+        flat_passes("C")
+    SPEC["skip_photo"] = True
 if not SPEC.get("skip_photo"):
     bpy.ops.render.render(write_still=True)
 
@@ -699,6 +798,11 @@ tol = 0.006 * S
 
 def visible(p):
     p = Vector(p)
+    if FLAT:   # orthographic: rays are parallel to the view direction
+        vd = (target - camloc).normalized()
+        o = p - vd * 10 * S
+        hit, loc, *_ = scene.ray_cast(dg, o, vd, distance=10 * S + tol)
+        return 1 if (not hit or (loc - o).length >= 10 * S - tol) else 0
     d = p - camloc
     L = d.length
     hit, loc, *_ = scene.ray_cast(dg, camloc, d.normalized(), distance=L + tol)

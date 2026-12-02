@@ -11,6 +11,9 @@ on:
       res:
         description: Render resolution override (blank = spec default)
         default: ""
+      flat:
+        description: "1 = 2D flat data passes"
+        default: ""
 jobs:
   render:
     runs-on: ubuntu-latest
@@ -48,6 +51,7 @@ jobs:
           SAMPLES: ${{ github.event.inputs.samples }}
           ONLY: ${{ github.event.inputs.only }}
           RES: ${{ github.event.inputs.res }}
+          FLAT2D: ${{ github.event.inputs.flat }}
         run: |
           mkdir -p out
           for f in specs/*.json; do
